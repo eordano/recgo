@@ -3,10 +3,15 @@ package transcribe
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // RECGO_REALTIME_E2E=<16 kHz mono s16le wav> RECGO_STT_ENDPOINT=https://host/v1
@@ -110,5 +115,101 @@ func TestUpsample16to24(t *testing.T) {
 	}
 	if !have || carry != 900 {
 		t.Fatalf("carry = %d, have = %v", carry, have)
+	}
+}
+
+func TestLivePartialTakesWholePreviewsOverTheirDeltas(t *testing.T) {
+	const partial = "input_audio_buffer.partial_transcription"
+	const delta = "conversation.item.input_audio_transcription.delta"
+	var p livePartial
+	steps := []struct {
+		ev      realtimeEvent
+		want    string
+		changed bool
+	}{
+		{realtimeEvent{Type: partial, Transcript: "Hello, world how"}, "Hello, world how", true},
+		{realtimeEvent{Type: delta, Delta: "Hello,"}, "Hello, world how", false},
+		{realtimeEvent{Type: partial, Transcript: "Hello, world how are you"}, "Hello, world how are you", true},
+		{realtimeEvent{Type: delta, Delta: " world how"}, "Hello, world how are you", false},
+	}
+	for i, step := range steps {
+		next, changed := p.apply(step.ev)
+		if next.text != step.want || changed != step.changed {
+			t.Fatalf("step %d: got %q changed=%v, want %q changed=%v", i, next.text, changed, step.want, step.changed)
+		}
+		p = next
+	}
+	var deltasOnly livePartial
+	for _, d := range []string{"Hello,", " world"} {
+		deltasOnly, _ = deltasOnly.apply(realtimeEvent{Type: delta, Delta: d})
+	}
+	if deltasOnly.text != "Hello, world" {
+		t.Fatalf("a recogniser that sends only deltas: got %q", deltasOnly.text)
+	}
+}
+
+func TestRealtimeSurvivesSilenceAcrossPings(t *testing.T) {
+	origInterval, origTimeout := realtimePingInterval, realtimePingTimeout
+	realtimePingInterval = 30 * time.Millisecond
+	realtimePingTimeout = 200 * time.Millisecond
+	defer func() {
+		realtimePingInterval = origInterval
+		realtimePingTimeout = origTimeout
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		// Consume incoming messages (session.update + pings handled automatically by Read).
+		go func() {
+			for {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+		}()
+		// Stay silent across several ping intervals, then emit one completed transcript.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+		ev, _ := json.Marshal(map[string]any{
+			"type":       "conversation.item.input_audio_transcription.completed",
+			"item_id":    "item_1",
+			"transcript": "still connected after silence",
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ev)
+		<-ctx.Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s := NewFeed(ctx, Config{Endpoint: srv.URL + "/v1", Realtime: true})
+	if err := s.StartFeed(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	for {
+		select {
+		case st, ok := <-s.Updates():
+			if !ok {
+				t.Fatal("updates channel closed before transcript arrived")
+			}
+			if st.Err != nil {
+				t.Fatalf("silent connection must not error: %v", st.Err)
+			}
+			if st.PassText == "still connected after silence" {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for transcript after silence")
+		}
 	}
 }

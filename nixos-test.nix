@@ -125,7 +125,7 @@ let
             machine.succeed(
                 "su - alice -c 'XDG_RUNTIME_DIR=/run/user/1000 "
                 + "ffmpeg -hide_banner -loglevel error -f pulse -ar 48000 "
-                + "-thread_queue_size 1024 -i recgo_mock.monitor -t 2 "
+                + "-i recgo_mock.monitor -t 2 "
                 + "-ac 1 -ar 16000 -f wav /tmp/mic.wav'"
             )
             size = int(machine.succeed("stat -c %s /tmp/mic.wav").strip())

@@ -99,6 +99,9 @@ func mouseDevices() []string {
 }
 
 func StartClickTap(onClick func(Click)) (func(), error) {
+	if sock := niriSocketPath(); sock != "" {
+		return niriStartClickTap(sock, onClick)
+	}
 	devs := mouseDevices()
 	if len(devs) == 0 {
 		return nil, fmt.Errorf("click capture: no /dev/input devices found")
@@ -166,6 +169,9 @@ func StartClickTap(onClick func(Click)) (func(), error) {
 }
 
 func StartWindowWatch(onFocus func(string), onWindow func(string)) (func(), error) {
+	if sock := niriSocketPath(); sock != "" {
+		return niriStartWindowWatch(sock, onFocus, onWindow)
+	}
 	bridge, err := openBridge()
 	if err != nil {
 		return nil, fmt.Errorf("window watching: %w", err)
@@ -187,6 +193,9 @@ func StartWindowWatch(onFocus func(string), onWindow func(string)) (func(), erro
 }
 
 func DisplayList() []DisplayInfo {
+	if sock := niriSocketPath(); sock != "" {
+		return niriDisplayList(sock)
+	}
 	bridge, err := openBridge()
 	if err != nil {
 		return nil
@@ -293,6 +302,9 @@ func parseWindowRect(raw string) (WindowRect, bool) {
 // answer from the click that just reported this position, else a one-shot
 // KWin script. Compositors other than KWin answer false.
 func WindowAt(x, y float64) (WindowRect, bool) {
+	if sock := niriSocketPath(); sock != "" {
+		return niriWindowAt(sock)
+	}
 	bridge, err := openBridge()
 	if err != nil {
 		return WindowRect{}, false

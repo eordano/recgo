@@ -30,6 +30,8 @@ type DesktopOptions struct {
 	GstLaunch    string
 	OneSource    bool
 	Screen       *DisplayInfo
+	// VideoPath also records the stream as a video file (see PumpOptions).
+	VideoPath string
 }
 
 // ScreenChoiceLocal says whether the caller must pick the screen itself
@@ -53,9 +55,19 @@ func OpenDesktop(o DesktopOptions) (*Desktop, error) {
 		return nil, err
 	}
 
-	pump, err := StartPump(sess, sess.Streams[0], PumpOptions{
+	po2 := PumpOptions{
 		Now: o.Now, Dir: o.FrameDir, WindowMs: o.WindowMs, GstLaunch: o.GstLaunch,
-	})
+		VideoPath: o.VideoPath,
+	}
+	if src := sess.Streams[0]; src.Type == SourceWindow {
+		// A window can be resized while it is recorded and the muxer takes
+		// one size, so its video is pinned to the size it started with.
+		po2.VideoW, po2.VideoH = int(src.W)&^1, int(src.H)&^1
+		if po2.VideoW == 0 || po2.VideoH == 0 {
+			po2.VideoPath = ""
+		}
+	}
+	pump, err := StartPump(sess, sess.Streams[0], po2)
 	if err != nil {
 		sess.Close()
 		return nil, err
@@ -139,6 +151,10 @@ func (d *Desktop) Snapshot() (image.Image, error) {
 }
 
 func (d *Desktop) Frames() int { return d.pump.Count() }
+
+// Video is valid after Close: the video file, the session time of its
+// first frame, or the reason there is none.
+func (d *Desktop) Video() (path string, startMs float64, note string) { return d.pump.Video() }
 
 // FrameStream reports that frames arrive continuously from the portal
 // pump, one per screen change, so an unchanged frame is evidence that

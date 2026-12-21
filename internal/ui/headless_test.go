@@ -107,3 +107,30 @@ func TestHeadlessStdinAndSignalsStopLikeTheQKey(t *testing.T) {
 		t.Fatal("q on stdin must quit like the key")
 	}
 }
+
+func TestTransientTranscribeErrorDoesNotStopTranscription(t *testing.T) {
+	m, _ := headlessModel(t, Options{})
+	m.transcribing = true
+	next, _ := m.Update(transcribeStateMsg{
+		src:   transcribeSourceMic,
+		state: transcribe.State{Err: errors.New("temporary drop")},
+	})
+	m = next.(Model)
+	if !m.transcribing {
+		t.Fatal("a transient transcribe error must not stop live transcription")
+	}
+	if m.err == nil {
+		t.Fatal("the transient error should be surfaced on m.err")
+	}
+	next, _ = m.Update(transcribeStateMsg{
+		src:   transcribeSourceSys,
+		state: transcribe.State{Locked: "recovered", PassText: "recovered"},
+	})
+	m = next.(Model)
+	if m.err != nil {
+		t.Fatalf("m.err must clear once transcription recovers, got %v", m.err)
+	}
+	if m.transcriptSys != "recovered" {
+		t.Fatalf("transcriptSys = %q, want recovered", m.transcriptSys)
+	}
+}

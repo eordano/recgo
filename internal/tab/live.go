@@ -27,9 +27,10 @@ const (
 // SESSION.live.md in the session folder, rewritten as the stream grows and
 // replaced by the real SESSION.md at stop.
 type LiveView struct {
-	rec    *Recording
-	out    io.Writer
-	header string
+	rec     *Recording
+	out     io.Writer
+	header  string
+	onEvent func(Event)
 
 	printMu sync.Mutex
 
@@ -81,6 +82,22 @@ func (v *LiveView) Stop() {
 	os.Remove(filepath.Join(v.rec.OutDir, LiveDocName))
 }
 
+// SetOnEvent installs an optional callback invoked for every settled live event.
+func (v *LiveView) SetOnEvent(fn func(Event)) {
+	v.mu.Lock()
+	v.onEvent = fn
+	v.mu.Unlock()
+}
+
+func (v *LiveView) emitEvent(e Event) {
+	v.mu.Lock()
+	fn := v.onEvent
+	v.mu.Unlock()
+	if fn != nil {
+		fn(e)
+	}
+}
+
 func (v *LiveView) printf(format string, args ...any) {
 	v.printMu.Lock()
 	fmt.Fprintf(v.out, format+"\n", args...)
@@ -128,26 +145,38 @@ func (v *LiveView) consume() {
 		case isNoise(e):
 		case e.Kind == "mark":
 			v.printf("%s  Mark: %d", stamp, e.Seq)
+			v.emitEvent(e)
 		case e.Kind == "note":
 			v.printf("%s  Note: %s", stamp, oneLine(e.Text))
+			v.emitEvent(e)
 		case e.Kind == "navigation":
 			v.printf("%s  %s", stamp, navigationLine(e))
+			v.emitEvent(e)
 		case e.Kind == "tab-switch":
 			v.printf("%s  Tab: %s", stamp, oneLine(FirstNonEmpty(e.Title, e.URL)))
+			v.emitEvent(e)
 		case e.Kind == "focus":
 			v.printf("%s  Focus: %s", stamp, oneLine(e.Title))
+			v.emitEvent(e)
 		case e.Kind == "window-appear":
 			v.printf("%s  Window: %s", stamp, oneLine(e.Title))
+			v.emitEvent(e)
+		case e.Kind == "typing":
+			v.printf("%s  %s", stamp, typingLine(e))
+			v.emitEvent(e)
 		case e.Kind == "hmr":
 			v.printf("%s", oneLine(fmt.Sprintf("%s  HMR: %s %s %s",
 				stamp, e.Flavor, e.Type, strings.Join(e.Files, ", "))))
+			v.emitEvent(e)
 		case isError(e):
 			if echoesANetworkError(e, v.rec.Snapshot()) {
 				continue
 			}
 			v.printf("%s  %s", stamp, errorLine(e))
+			v.emitEvent(e)
 		case e.Kind == "console":
 			v.printf("%s  console.%s: %s", stamp, consoleLevel(e), clip(e.Text, 200))
+			v.emitEvent(e)
 		}
 	}
 }
@@ -179,6 +208,7 @@ func (v *LiveView) flushClicks(force bool) {
 	for _, seq := range ready {
 		e := byShotSeq[seq]
 		v.printf("%s  %s", FormatClock(e.T), clickLine(e))
+		v.emitEvent(e)
 		delete(v.pending, seq)
 	}
 }

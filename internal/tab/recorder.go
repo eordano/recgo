@@ -80,6 +80,11 @@ type Event struct {
 
 	Note string `json:"note,omitempty"`
 
+	// A typing burst (recgo-desktop): how many keys and for how long. Which
+	// keys is never recorded.
+	Keys       int     `json:"keys,omitempty"`
+	DurationMs float64 `json:"durationMs,omitempty"`
+
 	TargetID string `json:"targetId,omitempty"`
 }
 
@@ -110,7 +115,56 @@ type Recorder struct {
 	frameSubs map[int]chan struct{}
 	nextSub   int
 
+	companion    bool
+	engaged      bool
+	onPageClick  func(PageClick)
+	onPageTyping func(PageClick)
+
 	pending sync.WaitGroup
+}
+
+// PageClick is a click a companion recorder saw in a page: when it went
+// down on the session clock, where the page was, and the element under it.
+// X and Y are viewport coordinates, not the desktop's. A typing report has
+// the same shape: Elem is the field the keys went to, X and Y are zero.
+type PageClick struct {
+	T          float64
+	URL, Title string
+	TargetID   string
+	X, Y       float64
+	Elem       *Element
+}
+
+// SetCompanion makes the recorder a source for another recorder's timeline
+// (recgo-desktop, which owns the clicks and the screenshots): no screencast,
+// no record-start or record-stop, and a click goes to onClick instead of
+// becoming an event, and onTyping hears which field keys are going to (never
+// the keys). A tab stays silent until the person focuses or clicks
+// it during the recording, so the tabs they never looked at leave no URL,
+// title, console line or websocket frame in the session. Call before Start.
+func (r *Recorder) SetCompanion(onClick, onTyping func(PageClick)) {
+	r.companion = true
+	r.onPageClick = onClick
+	r.onPageTyping = onTyping
+}
+
+func (r *Recorder) silent() bool {
+	if !r.companion {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.engaged
+}
+
+// engage is a companion tab's first focus or click, and every later one:
+// from here its events are recorded, and it is the tab in front.
+func (r *Recorder) engage() {
+	r.mu.Lock()
+	r.engaged = true
+	url, title := r.lastURL, r.lastTitle
+	r.mu.Unlock()
+	r.session.SetActiveTarget(r.targetID, url, title)
 }
 
 func NewRecorder(cdp *CDP, clock *Clock, outDir string) *Recorder {
@@ -136,6 +190,9 @@ func (r *Recorder) Recording() *Recording { return r.session }
 func (r *Recorder) push(e Event) *Event {
 	if e.TargetID == "" {
 		e.TargetID = r.targetID
+	}
+	if r.silent() {
+		return &e
 	}
 	return r.session.Push(e)
 }
@@ -173,6 +230,11 @@ func (r *Recorder) Start() (offsetMs, errorMs float64, err error) {
 		if err != nil {
 			return 0, 0, err
 		}
+	}
+
+	if r.companion {
+		r.seedLocation(r.pageLocation())
+		return offsetMs, errorMs, nil
 	}
 
 	r.cdp.On("Page.screencastFrame", r.onScreencastFrame)
@@ -225,6 +287,7 @@ func (r *Recorder) registerHandlers() {
 			X           float64  `json:"x"`
 			Y           float64  `json:"y"`
 			Visible     bool     `json:"visible"`
+			Focused     *bool    `json:"focused"`
 			Target      *Element `json:"target"`
 			Interactive *Element `json:"interactive"`
 		}
@@ -246,10 +309,26 @@ func (r *Recorder) registerHandlers() {
 			if el == nil {
 				el = msg.Target
 			}
+			if r.companion {
+				r.engage()
+				if r.onPageClick != nil {
+					r.onPageClick(PageClick{T: t, URL: msg.URL, Title: msg.Title,
+						TargetID: r.targetID, X: msg.X, Y: msg.Y, Elem: el})
+				}
+				return
+			}
 			r.onClick(t, msg.URL, msg.Title, msg.X, msg.Y, el)
+		case "typing":
+			if r.companion {
+				r.engage()
+				if r.onPageTyping != nil {
+					r.onPageTyping(PageClick{T: t, URL: msg.URL, Title: msg.Title,
+						TargetID: r.targetID, Elem: msg.Target})
+				}
+			}
 		case "visibility":
 			if msg.Top {
-				r.onVisibility(msg.Visible, msg.URL, msg.Title)
+				r.onVisibility(msg.Visible, msg.Focused != nil && *msg.Focused, msg.URL, msg.Title)
 			}
 		}
 	})
@@ -396,6 +475,9 @@ func (r *Recorder) wsFrameHandler(direction string) EventHandler {
 		url := r.wsURLs[v.RequestID]
 		r.mu.Unlock()
 
+		if r.silent() {
+			return
+		}
 		r.session.WriteWSFrame(map[string]any{
 			"t": t, "direction": direction, "url": url,
 			"targetId": r.targetID, "payload": v.Response.PayloadData,
@@ -570,12 +652,20 @@ func (r *Recorder) onClick(t float64, url, title string, x, y float64, el *Eleme
 	}
 }
 
-func (r *Recorder) onVisibility(visible bool, url, title string) {
+func (r *Recorder) onVisibility(visible, focused bool, url, title string) {
 	r.mu.Lock()
 	r.visible = visible
 	r.targetURL = url
 	r.mu.Unlock()
 
+	// A companion follows a browser that is not the subject: every window
+	// has a visible tab, and only the one with focus is where the person is.
+	if r.companion {
+		if visible && focused {
+			r.engage()
+		}
+		return
+	}
 	if visible {
 		r.session.SetActiveTarget(r.targetID, url, title)
 	}
@@ -616,8 +706,10 @@ func (r *Recorder) Stop() []Event {
 	r.stopped = true
 	r.mu.Unlock()
 
-	r.push(Event{T: r.clock.Now(), Kind: "record-stop"})
-	r.cdp.Send("Page.stopScreencast", nil, nil)
+	if !r.companion {
+		r.push(Event{T: r.clock.Now(), Kind: "record-stop"})
+		r.cdp.Send("Page.stopScreencast", nil, nil)
+	}
 
 	r.pending.Wait()
 

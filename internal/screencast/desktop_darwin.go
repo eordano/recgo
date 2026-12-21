@@ -22,6 +22,7 @@ type DesktopOptions struct {
 	GstLaunch    string
 	OneSource    bool
 	Screen       *DisplayInfo
+	VideoPath    string
 }
 
 // ScreenChoiceLocal says whether the caller must pick the screen itself
@@ -88,6 +89,11 @@ func (d *Desktop) Source() string {
 
 func (d *Desktop) Frames() int  { return 0 }
 func (d *Desktop) Close() error { return nil }
+
+// Video: only the Linux portal pump records one so far.
+func (d *Desktop) Video() (path string, startMs float64, note string) {
+	return "", 0, "screen video is not recorded on macOS yet"
+}
 
 // FrameStream is false: screencapture takes one screenshot per event, so
 // there is never evidence that the screen did or did not repaint between

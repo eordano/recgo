@@ -45,6 +45,10 @@ type RemoteTranscriptionConfig struct {
 	Endpoint string `toml:"endpoint"`
 	APIKey   string `toml:"api_key"`
 	Model    string `toml:"model"`
+	// Vocabulary seeds the recogniser with names and terms it would otherwise
+	// mishear ("Jarvis, dcl-one, Bevy"): the decoder prompt of every live pass
+	// and of the final transcript. --stt-vocab overrides it.
+	Vocabulary string `toml:"vocabulary"`
 }
 
 type RecordingConfig struct {
@@ -56,10 +60,20 @@ type RecordingConfig struct {
 	MaxDuration string `toml:"max_duration"`
 }
 
+type AudioStreamConfig struct {
+	ID            string `toml:"id"`
+	Device        string `toml:"device"`
+	Role          string `toml:"role"`
+	STT           string `toml:"stt"`
+	TriggersAgent *bool  `toml:"triggers_agent"`
+	Record        *bool  `toml:"record"`
+}
+
 type AudioConfig struct {
-	PreferPipeWire bool   `toml:"prefer_pipewire"`
-	DefaultMic     string `toml:"default_mic"`
-	DefaultOutput  string `toml:"default_output"`
+	PreferPipeWire bool                `toml:"prefer_pipewire"`
+	DefaultMic     string              `toml:"default_mic"`
+	DefaultOutput  string              `toml:"default_output"`
+	Streams        []AudioStreamConfig `toml:"streams"`
 }
 
 type UIConfig struct {

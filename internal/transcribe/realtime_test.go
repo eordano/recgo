@@ -28,7 +28,7 @@ func fakeFFmpeg(t *testing.T, script string) string {
 func TestStartEmitsErrWhenFFmpegDies(t *testing.T) {
 	fakeFFmpeg(t, "#!/bin/sh\necho 'boom: no such device' >&2\nexit 1\n")
 
-	s := New(context.Background(), "0", Config{Endpoint: "http://127.0.0.1:0/v1"})
+	s := New(context.Background(), "0", Config{Endpoint: "http://127.0.0.1:0/v1", Chunked: true})
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestStartEmitsErrWhenFFmpegDies(t *testing.T) {
 func TestStopAfterFFmpegDeathDoesNotHang(t *testing.T) {
 	fakeFFmpeg(t, "#!/bin/sh\nexit 1\n")
 
-	s := New(context.Background(), "0", Config{Endpoint: "http://127.0.0.1:0/v1"})
+	s := New(context.Background(), "0", Config{Endpoint: "http://127.0.0.1:0/v1", Chunked: true})
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestStartArgv(t *testing.T) {
 	argvFile := filepath.Join(dir, "argv")
 	t.Setenv("FAKE_FFMPEG_ARGV", argvFile)
 
-	s := New(context.Background(), "3", Config{Endpoint: "http://127.0.0.1:0/v1"})
+	s := New(context.Background(), "3", Config{Endpoint: "http://127.0.0.1:0/v1", Chunked: true})
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -128,7 +128,7 @@ func feedAgainst(t *testing.T, handler http.HandlerFunc) *Session {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	s := NewFeed(context.Background(), Config{Endpoint: srv.URL})
+	s := NewFeed(context.Background(), Config{Endpoint: srv.URL, Chunked: true})
 	s.interval = 50 * time.Millisecond
 	if err := s.StartFeed(); err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestFeedSessionLocalBackendTranscribesAndThreadsPrompt(t *testing.T) {
 
 func TestStopDuringEmitDoesNotPanic(t *testing.T) {
 	for i := 0; i < 200; i++ {
-		s := NewFeed(context.Background(), Config{Endpoint: "http://127.0.0.1:0"})
+		s := NewFeed(context.Background(), Config{Endpoint: "http://127.0.0.1:0", Chunked: true})
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -387,5 +387,47 @@ func TestPromptRejectingEndpointDegradesToPromptless(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestPromptSeedsVocabularyAheadOfTheTail(t *testing.T) {
+	s := &Session{cfg: Config{Prompt: "Jarvis, dcl-one, Bevy"}}
+	if got := s.prompt(""); got != "Jarvis, dcl-one, Bevy" {
+		t.Fatalf("empty transcript: got %q", got)
+	}
+	if got := s.prompt("the rings are flat"); got != "Jarvis, dcl-one, Bevy. the rings are flat" {
+		t.Fatalf("short transcript: got %q", got)
+	}
+	long := strings.Repeat("word ", 400)
+	got := s.prompt(long)
+	if !strings.HasPrefix(got, "Jarvis, dcl-one, Bevy. ") || len(got) > promptTailBytes {
+		t.Fatalf("long transcript: vocabulary first and within budget, got %d bytes starting %q", len(got), got[:30])
+	}
+	if plain := (&Session{}).prompt("just the tail"); plain != "just the tail" {
+		t.Fatalf("no vocabulary: got %q", plain)
+	}
+}
+
+func TestMergeSessionExtraFoldsOneLevelDeep(t *testing.T) {
+	sess := map[string]any{
+		"turn_detection":     map[string]any{"type": "server_vad", "silence_duration_ms": 900},
+		"input_audio_format": "pcm16",
+	}
+	raw := `{"turn_detection":{"early_final_ms":250},"input_audio_transcription":{"partial_beam_size":1}}`
+	if err := mergeSessionExtra(sess, raw); err != nil {
+		t.Fatal(err)
+	}
+	td := sess["turn_detection"].(map[string]any)
+	if td["silence_duration_ms"] != 900 || td["early_final_ms"] != float64(250) || td["type"] != "server_vad" {
+		t.Fatalf("turn_detection = %v", td)
+	}
+	if sess["input_audio_transcription"].(map[string]any)["partial_beam_size"] != float64(1) {
+		t.Fatalf("input_audio_transcription = %v", sess["input_audio_transcription"])
+	}
+	if err := mergeSessionExtra(sess, "not json"); err == nil {
+		t.Fatal("bad JSON must fail")
+	}
+	if err := mergeSessionExtra(sess, ""); err != nil {
+		t.Fatal(err)
 	}
 }

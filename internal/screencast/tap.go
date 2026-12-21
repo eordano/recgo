@@ -1,12 +1,19 @@
 package screencast
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Click is one system-wide mouse press, in global display points.
 type Click struct {
 	X, Y   float64
 	Button int // 1 left, 2 right
 }
+
+// ErrNoKeyTap is StartKeyTap on a platform that has none yet; a recorder
+// carries on without typing detection and does not report it as a fault.
+var ErrNoKeyTap = errors.New("typing detection is not available on this platform")
 
 // WindowRect is the window under a point: its title and class, and its
 // CLIENT area (no frame or title bar) in the same global points the click

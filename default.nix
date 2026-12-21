@@ -35,7 +35,7 @@ let
       ];
     };
 
-    vendorHash = "sha256-ukaXhVbG4G9m6TfALS53V8K4CTN33anRZDt8e/8Q+vU=";
+    vendorHash = "sha256-s7cRKPVP9GUmq98uyJ7e7EAMTDIUh+JPtdRNbAdBBLY=";
 
     __darwinAllowLocalNetworking = true;
   };
@@ -64,6 +64,7 @@ stdenvNoCC.mkDerivation rec {
       gst_all_1.gstreamer
       gst_all_1.gst-plugins-base
       gst_all_1.gst-plugins-good
+      gst_all_1.gst-plugins-ugly
       pipewire
     ]
   );
@@ -139,6 +140,7 @@ stdenvNoCC.mkDerivation rec {
                     gst_all_1.gstreamer
                     gst_all_1.gst-plugins-base
                     gst_all_1.gst-plugins-good
+                    gst_all_1.gst-plugins-ugly
                     pipewire
                   ]
                 }''}

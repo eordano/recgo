@@ -15,6 +15,13 @@ type Follower struct {
 	// means follow the whole browser, which is the default.
 	Pin string
 
+	// Companion follows the browser for another recorder's timeline (see
+	// Recorder.SetCompanion): page clicks go to OnPageClick, tabs are not
+	// listed in the events, and a browser with no page open yet is fine.
+	Companion    bool
+	OnPageClick  func(PageClick)
+	OnPageTyping func(PageClick)
+
 	OnUpdate func()
 
 	mu        sync.Mutex
@@ -38,7 +45,7 @@ func (f *Follower) Start() error {
 	if err != nil {
 		return err
 	}
-	if len(tabs) == 0 {
+	if len(tabs) == 0 && !f.Companion {
 		return fmt.Errorf("no recordable tabs on port %d — is the browser running with --remote-debugging-port=%d?", f.Port, f.Port)
 	}
 	if f.Pin != "" {
@@ -66,7 +73,7 @@ func (f *Follower) Start() error {
 		}
 		attached++
 	}
-	if attached == 0 {
+	if attached == 0 && !f.Companion {
 		return fmt.Errorf("could not attach to any of %d tab(s): %w", len(tabs), firstErr)
 	}
 
@@ -125,6 +132,9 @@ func (f *Follower) Attach(t TabInfo) error {
 	}
 
 	rec := NewSessionRecorder(cdp, f.Recording, t.ID, t.URL)
+	if f.Companion {
+		rec.SetCompanion(f.OnPageClick, f.OnPageTyping)
+	}
 	if _, _, err := rec.Start(); err != nil {
 		cdp.Close()
 		return err
@@ -135,10 +145,12 @@ func (f *Follower) Attach(t TabInfo) error {
 	f.titles[t.ID] = t.Title
 	f.mu.Unlock()
 
-	f.Recording.Push(Event{
-		T: f.Recording.Clock.Now(), Kind: "tab-attach",
-		URL: t.URL, Title: t.Title, TargetID: t.ID,
-	})
+	if !f.Companion {
+		f.Recording.Push(Event{
+			T: f.Recording.Clock.Now(), Kind: "tab-attach",
+			URL: t.URL, Title: t.Title, TargetID: t.ID,
+		})
+	}
 	f.notify()
 	return nil
 }
@@ -156,6 +168,9 @@ func (f *Follower) detach(id string) {
 
 	url := rec.URL()
 	rec.Stop()
+	if f.Companion {
+		return
+	}
 	f.Recording.Push(Event{
 		T: f.Recording.Clock.Now(), Kind: "tab-close",
 		URL: url, Title: title, TargetID: id,

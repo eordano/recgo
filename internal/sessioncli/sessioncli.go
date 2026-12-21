@@ -19,15 +19,27 @@ import (
 	"github.com/eordano/recgo/internal/tab"
 )
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, "; ") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 type Options struct {
 	Out, Mic, SystemAudio, FFmpeg        string
 	STTBackend, STTURL, STTModel, STTKey string
-	STTLanguage                          string
+	STTLanguage, STTVocab                string
 	WhisperBin, WhisperModel, WhisperVAD string
 	TitleBackend, TitleURL, TitleModel   string
-	CfgURL, CfgModel, CfgKey             string
+	CfgURL, CfgModel, CfgKey, CfgVocab   string
+	CfgStreams                           []config.AudioStreamConfig
+	AudioStreams                         stringSliceFlag
 	SyncTarget, SyncKey                  string
 	Portal, PortalRoom                   string
+	PortalInteractive, PortalToken       string
+	PortalPeer                           string
 	Duration                             time.Duration
 	LiveRealtime, NoAudio, NoVAD         bool
 	KeepRaw, JSON, Live, NoSync          bool
@@ -58,7 +70,7 @@ func (o *Options) Register(liveHelp string) {
 			"'sysaudio on' on stdin mutes and unmutes it while recording")
 	flag.StringVar(&o.FFmpeg, "ffmpeg", "ffmpeg", "ffmpeg binary")
 	flag.StringVar(&o.STTBackend, "stt-backend", "auto",
-		"auto (local if a whisper model is found, else remote) | local (whisper.cpp, nothing leaves this machine) | remote (uploads audio) | realtime (uploads audio; streams narration over the endpoint's /v1/realtime websocket as you speak, final transcript via the batch endpoint) | none")
+		"auto (local if a whisper model is found, else remote) | local (whisper.cpp, nothing leaves this machine) | remote (uploads audio; live narration streams over the endpoint's /v1/realtime websocket when it has one, else as Silero-gated chunks; RECGO_LIVE_LANE=chunked forces chunks) | realtime (same as remote) | none")
 	flag.StringVar(&o.WhisperBin, "whisper-bin", "whisper-cli", "whisper.cpp CLI")
 	flag.StringVar(&o.WhisperModel, "whisper-model", "", "ggml model (default: discovered, see below)")
 	flag.StringVar(&o.WhisperVAD, "whisper-vad-model", "", "silero VAD model (default: discovered)")
@@ -66,6 +78,9 @@ func (o *Options) Register(liveHelp string) {
 	flag.StringVar(&o.STTModel, "stt-model", "", "remote only: override the per-endpoint model")
 	flag.StringVar(&o.STTKey, "stt-api-key", "", "remote only: bearer token (falls back to $OPENAI_API_KEY / $LLM_API_KEY)")
 	flag.StringVar(&o.STTLanguage, "stt-language", "", "force a language instead of autodetecting")
+	flag.StringVar(&o.STTVocab, "stt-vocab", "", "names and terms to seed the recogniser with, comma-separated "+
+		"(\"Jarvis, dcl-one, Bevy\"); live passes and the final transcript carry them as the decoder prompt "+
+		"(default: [transcription.remote] vocabulary in the config)")
 	flag.BoolVar(&o.NoVAD, "no-vad-correct", false, "remote only: skip the local silencedetect pass (NOT ADVISED)")
 	flag.BoolVar(&o.KeepRaw, "keep-raw", false, "keep audio.pcm alongside audio.wav")
 	flag.BoolVar(&o.JSON, "json", false, "also write session.json (full machine-readable timeline)")
@@ -81,6 +96,15 @@ func (o *Options) Register(liveHelp string) {
 			"everyone in the room for as long as the recording runs; requires --portal-room")
 	flag.StringVar(&o.PortalRoom, "portal-room", "",
 		"portal room to join; the room name is the only credential, so pick an unguessable one")
+	flag.StringVar(&o.PortalInteractive, "portal-interactive", "",
+		"portal server URL (wss://host or https://host): join ?intent=interactive as role=capture and "+
+			"push live narration, clicks, audio levels and JPEG frames in real time; requires --portal-room")
+	flag.StringVar(&o.PortalToken, "portal-token", "",
+		"optional token for --portal-interactive when the portal server sets PORTAL_INTERACTIVE_TOKEN")
+	flag.StringVar(&o.PortalPeer, "portal-peer", "",
+		"peer ID for --portal-interactive (default: recgo-<host>-<pid>)")
+	flag.Var(&o.AudioStreams, "audio-stream",
+		"extra audio stream (repeatable): id=vlc,device=app:vlc,role=media,stt=realtime,triggers=false,record=true")
 	flag.StringVar(&o.SyncTarget, "sync-target", "",
 		"rsync destination (host:/path) for the finished session; defaults to the [upload] "+
 			"target in the config file, and is empty unless an operator set one. PUSHES THE "+
@@ -121,6 +145,8 @@ func (o *Options) Load() {
 	o.CfgURL = cfg.Transcription.Remote.Endpoint
 	o.CfgModel = cfg.Transcription.Remote.Model
 	o.CfgKey = cfg.Transcription.Remote.APIKey
+	o.CfgVocab = cfg.Transcription.Remote.Vocabulary
+	o.CfgStreams = cfg.Audio.Streams
 	if o.SyncTarget == "" && cfg.Upload.Enabled {
 		o.SyncTarget = cfg.Upload.Target
 		o.SyncKey = cfg.Upload.SSHKey
@@ -129,6 +155,24 @@ func (o *Options) Load() {
 
 func (o Options) Endpoints() []tab.Endpoint {
 	return tab.Endpoints(o.STTURL, o.STTModel, o.CfgURL, o.CfgModel)
+}
+
+// VocabHint is the fixed vocabulary for this session: --stt-vocab, else the
+// config's; "" when neither is set.
+func (o Options) VocabHint() string {
+	return strings.TrimSpace(tab.FirstNonEmpty(o.STTVocab, o.CfgVocab))
+}
+
+// withVocab puts the fixed vocabulary ahead of a page-derived prompt.
+func withVocab(fixed, prompt string) string {
+	switch {
+	case fixed == "":
+		return prompt
+	case prompt == "":
+		return fixed
+	default:
+		return fixed + ", " + prompt
+	}
 }
 
 // ResolveBackend turns realtime into remote plus live streaming, and auto into
@@ -180,6 +224,33 @@ func (o Options) StartPortal(root string) (stop func(), err error) {
 		return nil, err
 	}
 	return bridge.Close, nil
+}
+
+// StartInteractivePortal connects to Portal's ?intent=interactive pub/sub lane when configured.
+func (o Options) StartInteractivePortal(peerDefault string, onCmd func(string, map[string]any)) (*tab.InteractivePortal, error) {
+	if o.PortalInteractive == "" {
+		return nil, nil
+	}
+	if o.PortalRoom == "" {
+		return nil, fmt.Errorf("--portal-interactive requires --portal-room")
+	}
+	peer := o.PortalPeer
+	if peer == "" {
+		peer = peerDefault
+	}
+	return tab.StartInteractivePortal(tab.InteractivePortalOptions{
+		Server: o.PortalInteractive,
+		Room:   o.PortalRoom,
+		Peer:   peer,
+		Token:  o.PortalToken,
+		Logf:   func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
+		OnCmd:  onCmd,
+	})
+}
+
+// AudioStreamSpecs returns the merged config + CLI extra audio streams.
+func (o Options) AudioStreamSpecs() ([]tab.AudioStreamSpec, error) {
+	return tab.MergeAudioStreams(o.CfgStreams, o.AudioStreams)
 }
 
 func (o Options) StartMic(clock *tab.Clock, dir, monitor string, tap func([]byte)) (*tab.Mic, error) {
@@ -241,9 +312,10 @@ func (o Options) transcribe(clock *tab.Clock, wav string, vocab func() string) *
 
 	prompt := ""
 	if vocab != nil {
-		if prompt = vocab(); prompt != "" {
-			fmt.Fprintf(os.Stderr, "stt: vocabulary hint, %d terms\n", strings.Count(prompt, ", ")+1)
-		}
+		prompt = vocab()
+	}
+	if prompt = withVocab(o.VocabHint(), prompt); prompt != "" {
+		fmt.Fprintf(os.Stderr, "stt: vocabulary hint, %d terms\n", strings.Count(prompt, ", ")+1)
 	}
 
 	if o.STTBackend == "local" {
@@ -322,14 +394,23 @@ func SystemAudio(mic *tab.Mic) string {
 
 // WaitForStop returns on Ctrl-C, SIGTERM or after d when d > 0.
 func WaitForStop(d time.Duration) {
+	WaitForStopCh(d, nil)
+}
+
+// WaitForStopCh also returns when stopCh is closed (e.g. remote Portal cmd: stop).
+func WaitForStopCh(d time.Duration, stopCh <-chan struct{}) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if d > 0 {
 		select {
 		case <-ctx.Done():
+		case <-stopCh:
 		case <-time.After(d):
 		}
 		return
 	}
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-stopCh:
+	}
 }

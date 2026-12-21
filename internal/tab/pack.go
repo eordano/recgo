@@ -29,8 +29,33 @@ type Meta struct {
 	AudioNote   string `json:"audioNote,omitempty"`
 	SystemAudio string `json:"systemAudio,omitempty"`
 	TitleNote   string `json:"titleNote,omitempty"`
+	// Video is the screen recording in the session folder, when there is
+	// one; its first frame is at VideoStartMs on the session clock.
+	Video        string  `json:"video,omitempty"`
+	VideoStartMs float64 `json:"videoStartMs,omitempty"`
 
 	System *SystemInfo `json:"system,omitempty"`
+
+	Interactive *InteractiveLink `json:"interactive,omitempty"`
+	Streams     []StreamRecord   `json:"streams,omitempty"`
+}
+
+type InteractiveLink struct {
+	SessionID     string `json:"session_id,omitempty"`
+	PortalRoom    string `json:"portal_room,omitempty"`
+	AgentHost     string `json:"agent_host,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	Adapter       string `json:"adapter,omitempty"`
+	TrajectoryRef string `json:"trajectory_ref,omitempty"`
+}
+
+type StreamRecord struct {
+	ID            string `json:"id"`
+	Device        string `json:"device,omitempty"`
+	Role          string `json:"role"`
+	STT           string `json:"stt,omitempty"`
+	TriggersAgent bool   `json:"triggers_agent"`
+	File          string `json:"file,omitempty"`
 }
 
 type PackOptions struct {
@@ -319,6 +344,36 @@ func clickLine(e Event) string {
 	return b.String()
 }
 
+// typingLine says that keys were typed, how many and for how long, and
+// where: the page field when a followed browser named it, else the window
+// that had focus. What was typed is not recorded; the screenshot taken when
+// the burst ends shows the result.
+func typingLine(e Event) string {
+	var b strings.Builder
+	b.WriteString("Typing:")
+	switch {
+	case e.Keys == 0:
+		b.WriteString(" started")
+	case e.Keys == 1:
+		b.WriteString(" 1 key")
+	case e.Keys > 1:
+		fmt.Fprintf(&b, " %d keys", e.Keys)
+	}
+	if e.DurationMs >= 100 {
+		fmt.Fprintf(&b, " over %.1fs", e.DurationMs/1000)
+	}
+	switch {
+	case e.Elem != nil:
+		b.WriteString(" in " + elementRef(e.Elem))
+		if label := elementLabel(e.Elem); label != "" {
+			b.WriteString(" " + label)
+		}
+	case e.Title != "":
+		b.WriteString(" in " + oneLine(e.Title))
+	}
+	return b.String()
+}
+
 const noRepaintNote = " — screen did not repaint"
 
 // clickKey names what a click hit, without the position or the image name,
@@ -483,7 +538,7 @@ const (
 // the front) during a sentence is what the words around it refer to.
 func isAnchor(e Event) bool {
 	switch e.Kind {
-	case "click", "mark", "focus", "window-appear":
+	case "click", "mark", "focus", "window-appear", "typing":
 		return true
 	}
 	return false
@@ -500,6 +555,8 @@ func anchorText(e Event) string {
 		return fmt.Sprintf("[focus %d]", e.Seq)
 	case "window-appear":
 		return fmt.Sprintf("[window %d]", e.Seq)
+	case "typing":
+		return fmt.Sprintf("[typing %d]", e.Seq)
 	}
 	return fmt.Sprintf("[click %d]", e.Seq)
 }
@@ -661,6 +718,12 @@ func buildStream(events []Event, utterances []Utterance) []streamLine {
 				line += " → " + img
 			}
 			add(e.T, 2, line)
+		case e.Kind == "typing":
+			line := fmt.Sprintf("%s  %s", stamp, typingLine(e))
+			if img := imageRef(e); img != "" {
+				line += " → " + img
+			}
+			add(e.T, 2, line)
 		case isError(e):
 			if echoesANetworkError(e, events) {
 				continue
@@ -703,6 +766,7 @@ func hmrLogPath(outDir string) string {
 var extraFileRoles = []struct{ Name, Role string }{
 	{"system.wav", "system audio"},
 	{"audio.wav", "microphone/narration audio"},
+	{"video.mkv", "screen video"},
 	{"audio.pcm", "raw microphone capture"},
 	{"session.json", "machine-readable timeline"},
 	{"logs", "raw dev-server websocket frames"},
@@ -951,6 +1015,11 @@ func Pack(outDir string, events []Event, clock *Clock, tr *Transcript, meta Meta
 	}
 	if meta.AudioNote != "" {
 		w("- Audio anchor: %s", oneLine(meta.AudioNote))
+	}
+	if meta.Video != "" {
+		w("- Screen video: `%s` starts at %s on this timeline, so a moment here is that much",
+			meta.Video, FormatT(meta.VideoStartMs))
+		w("  earlier in the video; a still screen adds no frames to it.")
 	}
 	if meta.SystemAudio != "" {
 		w("- System audio (%s) is mixed into audio.wav with the microphone; a", meta.SystemAudio)

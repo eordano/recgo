@@ -20,6 +20,7 @@ import (
 	"github.com/eordano/recgo/internal/audio"
 	"github.com/eordano/recgo/internal/logging"
 	"github.com/eordano/recgo/internal/proc"
+	"github.com/eordano/recgo/internal/vad"
 )
 
 const (
@@ -38,6 +39,28 @@ const (
 	promptTailBytes = 1024
 )
 
+// prompt is the decoder prompt for a pass: the fixed vocabulary first, then
+// as much of the locked transcript's tail as the prompt budget leaves.
+func (s *Session) prompt(locked string) string {
+	fixed := strings.TrimSpace(s.cfg.Prompt)
+	if fixed == "" {
+		return promptTail(locked)
+	}
+	room := promptTailBytes - len(fixed) - 2
+	if room <= 0 || locked == "" {
+		return fixed
+	}
+	tail := locked
+	if len(tail) > room {
+		cut := tail[len(tail)-room:]
+		if i := strings.IndexByte(cut, ' '); i >= 0 && i < len(cut)-1 {
+			cut = cut[i+1:]
+		}
+		tail = cut
+	}
+	return fixed + ". " + tail
+}
+
 func promptTail(s string) string {
 	if len(s) <= promptTailBytes {
 		return s
@@ -54,12 +77,28 @@ type Config struct {
 	APIKey   string
 	Model    string
 	// Realtime streams the audio over the endpoint's /v1/realtime websocket
-	// as it is captured, instead of posting a chunk every few seconds.
+	// as it is captured, instead of posting a chunk every few seconds. It is
+	// the default for an endpoint; Chunked (or RECGO_LIVE_LANE=chunked)
+	// posts gated chunks instead.
 	Realtime bool
+	Chunked  bool
+	// Language, when set, is sent with every pass and the realtime session
+	// instead of letting the endpoint autodetect; an endpoint that refuses
+	// the field is retried without it and it is omitted from then on.
+	Language string
+	// Prompt is a fixed vocabulary ("Jarvis, dcl-one, Bevy") seeded ahead of
+	// the transcript tail in every decoder prompt, so names the recogniser
+	// has never heard are spelled the way the session wants them.
+	Prompt string
 
 	LocalBin      string
 	LocalModel    string
 	LocalVADModel string
+
+	// VADModel is the ggml Silero export that gates the chunked lane, so
+	// only speech reaches the recogniser; empty falls back to LocalVADModel
+	// and then to vad.Discover, "off" sends every chunk as before.
+	VADModel string
 }
 
 func (c Config) withDefaults() Config {
@@ -68,6 +107,18 @@ func (c Config) withDefaults() Config {
 	}
 	if c.LocalBin == "" {
 		c.LocalBin = "whisper-cli"
+	}
+	switch os.Getenv("RECGO_LIVE_LANE") {
+	case "chunked":
+		c.Chunked, c.Realtime = true, false
+	case "realtime":
+		c.Realtime = true
+	}
+	if c.VADModel == "" {
+		c.VADModel = c.LocalVADModel
+	}
+	if c.VADModel == "" {
+		c.VADModel = vad.Discover()
 	}
 	return c
 }
@@ -109,6 +160,9 @@ type Session struct {
 
 	pcmMu sync.Mutex
 	pcm   []byte
+	// pcmBase is how many samples were trimmed off the front of pcm once
+	// every lane was past them; sample indices stay absolute.
+	pcmBase int
 
 	stderrMu   sync.Mutex
 	stderrTail []byte
@@ -128,10 +182,17 @@ type Session struct {
 	closed  bool
 	once    sync.Once
 
-	passFailed     atomic.Bool
-	promptRejected atomic.Bool
+	passFailed       atomic.Bool
+	rtConnected      atomic.Bool
+	promptRejected   atomic.Bool
+	languageRejected atomic.Bool
 
 	tmpWav string
+
+	gate        *vad.Gate
+	gateSamples int
+	gateParams  gateParams
+	gateStats   gateStats
 }
 
 func New(parent context.Context, mic string, cfg Config) *Session {
@@ -317,9 +378,36 @@ func (s *Session) consumeStderr(r io.Reader) {
 	}
 }
 
+// setupGate loads the Silero gate for the chunked lane; without a model the
+// lane sends every chunk, as it did before the gate.
+func (s *Session) setupGate() {
+	if s.cfg.VADModel == "" || s.cfg.VADModel == "off" {
+		logging.Log("transcribe: no Silero model, every chunk goes to the recogniser")
+		return
+	}
+	m, err := loadVAD(s.cfg.VADModel)
+	if err != nil {
+		logging.Log("transcribe: speech gate off: %v", err)
+		return
+	}
+	s.gate = m.NewGate(envInt("RECGO_CHUNK_SILENCE_MS", gateSilenceMs))
+	s.gateParams = defaultGateParams()
+	s.interval = gatedTick
+	logging.Log("transcribe: speech gate on (Silero %s)", m.Version)
+}
+
 func (s *Session) transcribeLoop() {
 	if s.tmpWav != "" {
 		defer os.Remove(s.tmpWav)
+	}
+	s.setupGate()
+	if s.gate != nil {
+		defer func() {
+			s.stateMu.RLock()
+			st := s.gateStats
+			s.stateMu.RUnlock()
+			logging.Log("transcribe: speech gate: %s", st)
+		}()
 	}
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
@@ -331,7 +419,11 @@ func (s *Session) transcribeLoop() {
 			if !s.inflight.TryLock() {
 				continue
 			}
-			s.doPass()
+			if s.gate != nil {
+				s.doGatedPass()
+			} else {
+				s.doPass()
+			}
 			s.inflight.Unlock()
 		}
 	}
@@ -341,7 +433,7 @@ func (s *Session) doPass() {
 	s.stateMu.RLock()
 	skipSamples := s.lockedN
 	gen0 := s.gen
-	prompt := promptTail(strings.TrimSpace(s.locked))
+	prompt := s.prompt(strings.TrimSpace(s.locked))
 	s.stateMu.RUnlock()
 
 	chunk := s.snapshotTail(skipSamples)
@@ -397,18 +489,37 @@ func (s *Session) doPass() {
 	}
 	s.locked += result
 	s.lockedN += fullSamples
+	locked := s.lockedN
 	snap := s.snapshot()
 	s.stateMu.Unlock()
+	s.trimPCM(locked)
 	snap.PassText = result
 	snap.PassStartSample = skipSamples + dropped/bytesPerSample
 	snap.PassEndSample = skipSamples + fullSamples
 	s.emit(snap)
 }
 
-func (s *Session) snapshotTail(skipSamples int) []byte {
-	skipBytes := skipSamples * bytesPerSample
+// trimAfter is how much consumed audio may pile up before trimPCM copies
+// the rest down: a minute, so a long session holds at most about two
+// minutes of PCM instead of all of it (115 MB an hour).
+const trimAfter = 60 * sampleRate
+
+// trimPCM drops the samples before keep (absolute) once enough piled up.
+func (s *Session) trimPCM(keep int) {
 	s.pcmMu.Lock()
 	defer s.pcmMu.Unlock()
+	drop := min(keep-s.pcmBase, len(s.pcm)/bytesPerSample)
+	if drop < trimAfter {
+		return
+	}
+	s.pcm = append([]byte(nil), s.pcm[drop*bytesPerSample:]...)
+	s.pcmBase += drop
+}
+
+func (s *Session) snapshotTail(skipSamples int) []byte {
+	s.pcmMu.Lock()
+	defer s.pcmMu.Unlock()
+	skipBytes := max(0, skipSamples-s.pcmBase) * bytesPerSample
 	if skipBytes >= len(s.pcm) {
 		return nil
 	}
@@ -441,12 +552,22 @@ func (s *Session) whisper(pcm []byte, model, prompt string) (string, error) {
 		prompt = ""
 	}
 	text, err := s.whisperOnce(pcm, model, prompt)
+	if err != nil && s.cfg.Language != "" && !s.languageRejected.Load() && isLanguageRejected(err) {
+		s.languageRejected.Store(true)
+		logging.Log("transcribe: endpoint rejects the language field, omitting it from now on: %v", err)
+		text, err = s.whisperOnce(pcm, model, prompt)
+	}
 	if err != nil && prompt != "" && isPromptRejected(err) {
 		s.promptRejected.Store(true)
 		logging.Log("transcribe: endpoint rejects decoder prompt, omitting it from now on: %v", err)
 		return s.whisperOnce(pcm, model, "")
 	}
 	return text, err
+}
+
+func isLanguageRejected(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "whisper http 400") && strings.Contains(msg, "language")
 }
 
 func isPromptRejected(err error) bool {
@@ -463,6 +584,9 @@ func (s *Session) whisperOnce(pcm []byte, model, prompt string) (string, error) 
 	_ = mp.WriteField("response_format", "json")
 	if prompt != "" {
 		_ = mp.WriteField("prompt", prompt)
+	}
+	if s.cfg.Language != "" && !s.languageRejected.Load() {
+		_ = mp.WriteField("language", s.cfg.Language)
 	}
 	fw, err := mp.CreateFormFile("file", "audio.wav")
 	if err != nil {

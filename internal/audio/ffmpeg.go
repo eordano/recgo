@@ -38,7 +38,13 @@ type Recorder struct {
 	mu           sync.Mutex
 	running      bool
 	started      bool
+	said         []string
 }
+
+// startGrace is how long Start watches a new ffmpeg: one that is gone by then
+// never opened its inputs (a rejected option, a device that is not there), and
+// a recorder in that state must not be reported as recording.
+const startGrace = 700 * time.Millisecond
 
 // MonitorGapFill pads a monitor capture with silence where its timestamps
 // jump: a relinked PipeWire stream pauses, the pulse demuxer stamps the wall
@@ -120,16 +126,21 @@ func (r *Recorder) Start(ctx context.Context) error {
 	r.running = true
 	r.mu.Unlock()
 
-	go r.parseProgress(stderr)
+	parsed := make(chan struct{})
+	go func() {
+		r.parseProgress(stderr)
+		close(parsed)
+	}()
 
 	go func() {
+		<-parsed
 		err := r.cmd.Wait()
 		r.mu.Lock()
 		r.running = false
 		r.mu.Unlock()
 
 		if err != nil && ctx.Err() == nil {
-			logging.Log("ffmpeg exited with error: %v", err)
+			logging.Log("ffmpeg exited with error: %v: %s", err, r.lastWords())
 		} else {
 			logging.Log("ffmpeg exited cleanly")
 		}
@@ -137,7 +148,23 @@ func (r *Recorder) Start(ctx context.Context) error {
 		close(r.done)
 	}()
 
+	select {
+	case <-r.done:
+		if ctx.Err() == nil {
+			return fmt.Errorf("ffmpeg exited as it started, nothing is being recorded: %s", r.lastWords())
+		}
+	case <-time.After(startGrace):
+	}
 	return nil
+}
+
+func (r *Recorder) lastWords() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.said) == 0 {
+		return "it printed nothing"
+	}
+	return strings.Join(r.said, " | ")
 }
 
 func (r *Recorder) parseProgress(stderr io.Reader) {
@@ -145,11 +172,20 @@ func (r *Recorder) parseProgress(stderr io.Reader) {
 	scanner.Split(scanFFmpegLines)
 
 	for scanner.Scan() {
-		if stats := parseProgressLine(scanner.Text()); stats != nil {
+		line := scanner.Text()
+		if stats := parseProgressLine(line); stats != nil {
 			select {
 			case r.progressChan <- *stats:
 			default:
 			}
+			continue
+		}
+		if line = strings.TrimSpace(line); line != "" {
+			r.mu.Lock()
+			if r.said = append(r.said, line); len(r.said) > 4 {
+				r.said = r.said[len(r.said)-4:]
+			}
+			r.mu.Unlock()
 		}
 	}
 }

@@ -348,9 +348,10 @@ func LocalLiveFeed(ctx context.Context, bin, model, vad string) (*transcribe.Ses
 // RemoteLiveFeed builds a live-transcription session against an
 // OpenAI-compatible endpoint. This is the one live path that uploads audio
 // while recording; callers announce it on stderr.
-func RemoteLiveFeed(ctx context.Context, ep Endpoint, key, modelOverride string) *transcribe.Session {
+func RemoteLiveFeed(ctx context.Context, ep Endpoint, key, modelOverride, language, vocab string) *transcribe.Session {
 	return transcribe.NewFeed(ctx, transcribe.Config{
 		Endpoint: ep.URL, APIKey: key, Model: FirstNonEmpty(modelOverride, ep.Model),
+		Language: language, Prompt: vocab,
 	})
 }
 
@@ -358,9 +359,10 @@ func RemoteLiveFeed(ctx context.Context, ep Endpoint, key, modelOverride string)
 // over the endpoint's /v1/realtime websocket as it is spoken, so narration
 // lands within a second instead of a pass every few seconds. Uploads audio
 // while recording, like RemoteLiveFeed; callers announce it on stderr.
-func RealtimeLiveFeed(ctx context.Context, ep Endpoint, key, modelOverride string) *transcribe.Session {
+func RealtimeLiveFeed(ctx context.Context, ep Endpoint, key, modelOverride, language, vocab string) *transcribe.Session {
 	return transcribe.NewFeed(ctx, transcribe.Config{
 		Endpoint: ep.URL, APIKey: key, Model: FirstNonEmpty(modelOverride, ep.Model), Realtime: true,
+		Language: language, Prompt: vocab,
 	})
 }
 

@@ -82,6 +82,12 @@ func run(o options) error {
 	}
 	defer stopPortal()
 
+	iportal, err := o.StartInteractivePortal("", nil)
+	if err != nil {
+		return err
+	}
+	defer iportal.Close()
+
 	var browser *exec.Cmd
 	if o.launch != "" || o.headless {
 		var profile string
@@ -169,6 +175,15 @@ func run(o options) error {
 			out = os.Stderr
 		}
 		lv = tab.StartLiveView(rec, out, header)
+		if iportal != nil {
+			lv.SetOnEvent(func(e tab.Event) { iportal.PublishTabEvent(provisional, e) })
+			iportal.PublishSessionMeta(map[string]any{
+				"recgo_session_id": filepath.Base(provisional),
+				"dir":              provisional,
+				"mode":             "recgo-browser",
+				"capture_target":   page,
+			})
+		}
 		if feed != nil {
 			if err := feed.StartFeed(); err != nil {
 				fmt.Fprintf(os.Stderr, "live narration: %v\n", err)
@@ -222,7 +237,8 @@ func run(o options) error {
 		SystemAudio: sessioncli.SystemAudio(mic),
 		TitleNote:   named.Note,
 		System:      tab.CollectSystemInfo(),
-	}, tab.PackOptions{JSON: o.JSON})
+		Interactive: iportal.InteractiveLink(),
+	}, tab.PackOptions{JSON: o.JSON || iportal != nil})
 	if err != nil {
 		return err
 	}
@@ -274,11 +290,11 @@ func (o options) liveFeed() (*transcribe.Session, func([]byte)) {
 		}
 		key := tab.APIKey(o.STTKey, o.CfgKey)
 		if o.LiveRealtime {
-			feed = tab.RealtimeLiveFeed(context.Background(), eps[0], key, o.STTModel)
+			feed = tab.RealtimeLiveFeed(context.Background(), eps[0], key, o.STTModel, o.STTLanguage, o.VocabHint())
 			fmt.Fprintf(os.Stderr, "live: streaming narration to %s over its realtime websocket as it is spoken "+
 				"-- the final transcript is still redone from the full recording (--live=false to disable)\n", eps[0].URL)
 		} else {
-			feed = tab.RemoteLiveFeed(context.Background(), eps[0], key, o.STTModel)
+			feed = tab.RemoteLiveFeed(context.Background(), eps[0], key, o.STTModel, o.STTLanguage, o.VocabHint())
 		}
 		fmt.Fprintf(os.Stderr, "live: streaming narration to %s as it is spoken -- the final "+
 			"transcript is still redone from the full recording (--live=false to disable)\n", eps[0].URL)

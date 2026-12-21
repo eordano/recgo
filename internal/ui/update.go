@@ -260,9 +260,19 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case transcribeStateMsg:
 		if msg.state.Err != nil {
 			m.err = msg.state.Err
-			m = m.stopTranscribe()
-			return m, nil
+			switch msg.src {
+			case transcribeSourceMic:
+				if m.transcribeMic != nil {
+					cmds = append(cmds, waitForTranscribe(m.transcribeMic.Updates(), transcribeSourceMic))
+				}
+			case transcribeSourceSys:
+				if m.transcribeSys != nil {
+					cmds = append(cmds, waitForTranscribe(m.transcribeSys.Updates(), transcribeSourceSys))
+				}
+			}
+			return m, tea.Batch(cmds...)
 		}
+		m.err = nil
 		switch msg.src {
 		case transcribeSourceMic:
 			m.transcriptMic = msg.state.Locked

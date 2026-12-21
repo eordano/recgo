@@ -754,3 +754,49 @@ func TestClickLineRendersDesktopRightClick(t *testing.T) {
 		"00.00.02  Click: 30,30 → 0003.png — right-click; outside ~ — Konsole — screen did not repaint",
 	)
 }
+
+func TestTypingLineSaysHowMuchAndWhereNeverWhat(t *testing.T) {
+	cases := []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Kind: "typing", Keys: 23, DurationMs: 4130, Title: "Konsole: ~/src"},
+			"Typing: 23 keys over 4.1s in Konsole: ~/src"},
+		{Event{Kind: "typing", Keys: 1}, "Typing: 1 key"},
+		{Event{Kind: "typing", Title: "Kate"}, "Typing: started in Kate"},
+	}
+	for _, c := range cases {
+		if got := typingLine(c.ev); got != c.want {
+			t.Errorf("typingLine = %q, want %q", got, c.want)
+		}
+	}
+	field := Event{Kind: "typing", Keys: 5, DurationMs: 900, Title: "Chromium",
+		Elem: &Element{Selector: "#query", Tag: "input"}}
+	if got := typingLine(field); !strings.Contains(got, "#query") || strings.Contains(got, "Chromium") {
+		t.Errorf("typingLine = %q, want the page field in place of the window", got)
+	}
+}
+
+func TestScreenVideoIsNamedWithItsOffset(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "video.mkv"), []byte("x"), sessionFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pack(dir, []Event{{T: 0, Kind: "record-start"}}, NewClock(), nil,
+		Meta{Slug: "video", Tool: "recgo-desktop", Video: "video.mkv", VideoStartMs: 1250}, PackOptions{JSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	md, _ := os.ReadFile(filepath.Join(dir, "SESSION.md"))
+	for _, want := range []string{
+		"- Screen video: `video.mkv` starts at 0:01.250 on this timeline",
+		"screen video: `video.mkv`",
+	} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("SESSION.md missing %q\ngot:\n%s", want, md)
+		}
+	}
+	js, _ := os.ReadFile(filepath.Join(dir, "session.json"))
+	if !strings.Contains(string(js), `"videoStartMs": 1250`) && !strings.Contains(string(js), `"videoStartMs":1250`) {
+		t.Errorf("session.json does not carry the video offset:\n%s", js)
+	}
+}

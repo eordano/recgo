@@ -215,6 +215,39 @@
     { capture: true, passive: true },
   );
 
+  // Typing: which field the keys are going to, never the keys. One report
+  // when a field starts taking keys and at most one a second after that, so
+  // the recorder can tell a burst moved to another field. The label is the
+  // field's own (aria-label, placeholder), not its text: in a contenteditable
+  // the text is what was typed.
+  let lastTyped = null;
+  let lastTypedAt = 0;
+  addEventListener(
+    'keydown',
+    (e) => {
+      if (!e.isTrusted || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (['Shift', 'Control', 'Alt', 'Meta', 'AltGraph'].includes(e.key)) return;
+      const field = e.target instanceof Element ? e.target : document.activeElement;
+      if (field === lastTyped && e.timeStamp - lastTypedAt < 1000) return;
+      lastTyped = field;
+      lastTypedAt = e.timeStamp;
+      const target = describe(field);
+      if (target) {
+        target.text =
+          field.getAttribute?.('aria-label') || field.getAttribute?.('placeholder') || null;
+      }
+      emit({
+        kind: 'typing',
+        timeOrigin: performance.timeOrigin,
+        pageTime: e.timeStamp,
+        url: location.href,
+        title: document.title,
+        target,
+      });
+    },
+    { capture: true, passive: true },
+  );
+
   // reveal.js and most SPA routers write the URL with history.pushState /
   // replaceState, which fire neither popstate nor hashchange, so the History
   // methods are wrapped too. The report is deferred a tick so a title the app

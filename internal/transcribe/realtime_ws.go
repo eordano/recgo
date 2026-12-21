@@ -25,6 +25,11 @@ const (
 	realtimeMaxRetry = 10 * time.Second
 )
 
+var (
+	realtimePingInterval = 30 * time.Second
+	realtimePingTimeout  = 10 * time.Second
+)
+
 // RealtimeURL turns an OpenAI-compatible base URL into the websocket of its
 // realtime lane: https://host/v1 -> wss://host/v1/realtime?intent=transcription.
 func RealtimeURL(endpoint string) (string, error) {
@@ -52,6 +57,31 @@ func RealtimeURL(endpoint string) (string, error) {
 	return u.String(), nil
 }
 
+// mergeSessionExtra folds RECGO_REALTIME_SESSION (a JSON object) into the
+// session.update one level deep, so a server option such as
+// turn_detection.early_final_ms can be tried without a rebuild.
+func mergeSessionExtra(sess map[string]any, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(raw), &extra); err != nil {
+		return fmt.Errorf("RECGO_REALTIME_SESSION: %w", err)
+	}
+	for k, v := range extra {
+		if sub, ok := v.(map[string]any); ok {
+			if cur, ok := sess[k].(map[string]any); ok {
+				for sk, sv := range sub {
+					cur[sk] = sv
+				}
+				continue
+			}
+		}
+		sess[k] = v
+	}
+	return nil
+}
+
 func envInt(name string, def int) int {
 	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
 		return v
@@ -59,16 +89,42 @@ func envInt(name string, def int) int {
 	return def
 }
 
+// usesRealtime: an endpoint streams over its realtime websocket unless the
+// chunked lane is asked for. The server runs Silero there, so silence never
+// reaches the recogniser, and partials arrive while the person speaks; an
+// endpoint without the websocket drops the session to the chunked lane.
 func (c Config) usesRealtime() bool {
-	return c.Realtime && c.Endpoint != ""
+	return c.Endpoint != "" && (c.Realtime || !c.Chunked)
 }
+
+// errNoRealtime is a websocket handshake the endpoint answered with a plain
+// HTTP status: it has no realtime route.
+type errNoRealtime struct{ err error }
+
+func (e errNoRealtime) Error() string { return e.err.Error() }
+
+const realtimeFallbackAfter = 3
 
 func (s *Session) realtimeLoop() {
 	backoff := time.Second
+	failures := 0
 	for s.ctx.Err() == nil {
+		started := time.Now()
 		err := s.realtimeOnce()
 		if s.ctx.Err() != nil {
 			return
+		}
+		if time.Since(started) >= realtimeMaxRetry {
+			backoff = time.Second
+		}
+		if err != nil && !s.rtConnected.Load() {
+			failures++
+			_, refused := err.(errNoRealtime)
+			if refused || failures >= realtimeFallbackAfter {
+				logging.Log("transcribe: realtime unavailable (%v), using the chunked lane", err)
+				s.transcribeLoop()
+				return
+			}
 		}
 		if err != nil {
 			logging.Log("transcribe: realtime: %v", err)
@@ -132,12 +188,13 @@ func (s *Session) realtimeOnce() error {
 	dcancel()
 	if err != nil {
 		if resp != nil {
-			return fmt.Errorf("dial %s: %v (http %d)", target, err, resp.StatusCode)
+			return errNoRealtime{fmt.Errorf("dial %s: %v (http %d)", target, err, resp.StatusCode)}
 		}
 		return fmt.Errorf("dial %s: %w", target, err)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(-1)
+	s.rtConnected.Store(true)
 
 	setup := map[string]any{
 		"type": "session.update",
@@ -148,11 +205,19 @@ func (s *Session) realtimeOnce() error {
 			"turn_detection": map[string]any{
 				"type": "server_vad", "create_response": false, "interrupt_response": false,
 				"threshold": 0.5, "prefix_padding_ms": 300,
-				"silence_duration_ms": envInt("RECGO_REALTIME_SILENCE_MS", 900),
+				"silence_duration_ms":       envInt("RECGO_REALTIME_SILENCE_MS", 900),
+				"speculative_transcription": true,
 			},
 			"input_audio_format":  "pcm16",
 			"output_audio_format": "pcm16",
 		},
+	}
+	if s.cfg.Language != "" {
+		// The realtime session takes the language (the decoder prompt only the batch passes do).
+		setup["session"].(map[string]any)["input_audio_transcription"] = map[string]any{"language": s.cfg.Language}
+	}
+	if err := mergeSessionExtra(setup["session"].(map[string]any), os.Getenv("RECGO_REALTIME_SESSION")); err != nil {
+		return err
 	}
 	if err := wsjson.Write(s.ctx, conn, setup); err != nil {
 		return fmt.Errorf("session.update: %w", err)
@@ -163,30 +228,52 @@ func (s *Session) realtimeOnce() error {
 	// clock starts at this connection's first sample, so base maps its
 	// millisecond offsets back onto the session's sample count.
 	s.pcmMu.Lock()
-	base := len(s.pcm) / bytesPerSample
+	base := s.pcmBase + len(s.pcm)/bytesPerSample
 	s.pcmMu.Unlock()
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	sendErr := make(chan error, 1)
+	bgErr := make(chan error, 2)
 	go func() {
-		sendErr <- s.realtimeSend(ctx, conn, base)
+		if err := s.realtimeSend(ctx, conn, base); err != nil {
+			bgErr <- err
+			cancel()
+		}
+	}()
+	go func() {
+		if err := realtimePing(ctx, conn); err != nil {
+			bgErr <- err
+			cancel()
+		}
 	}()
 
-	partials := map[string]string{}
-	var utterStart, utterEnd int
-	utterStart = -1
+	partials := map[string]livePartial{}
+	// Bounds are kept per item: the next utterance's speech_started often
+	// arrives before the previous one's transcript completes.
+	type bounds struct{ start, end int }
+	utter := map[string]*bounds{}
+	item := func(id string) *bounds {
+		b := utter[id]
+		if b == nil {
+			b = &bounds{start: -1, end: -1}
+			utter[id] = b
+		}
+		return b
+	}
 	for {
 		select {
-		case err := <-sendErr:
+		case err := <-bgErr:
 			return err
 		default:
 		}
-		rctx, rcancel := context.WithTimeout(ctx, realtimeMaxRetry*6)
-		_, data, err := conn.Read(rctx)
-		rcancel()
+		_, data, err := conn.Read(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
+			select {
+			case berr := <-bgErr:
+				return berr
+			default:
+			}
+			if s.ctx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("read: %w", err)
@@ -199,20 +286,18 @@ func (s *Session) realtimeOnce() error {
 		case "error":
 			return fmt.Errorf("server error: %s", strings.TrimSpace(string(ev.Error)))
 		case "input_audio_buffer.speech_started":
-			utterStart = s.realtimePos(base, ev.AudioStartMs)
-			utterEnd = -1
+			item(ev.ItemID).start = s.realtimePos(base, ev.AudioStartMs)
 		case "input_audio_buffer.speech_stopped":
-			utterEnd = s.realtimePos(base, ev.AudioEndMs)
+			item(ev.ItemID).end = s.realtimePos(base, ev.AudioEndMs)
 		case "input_audio_buffer.partial_transcription",
+			"input_audio_buffer.speculative_transcription",
 			"conversation.item.input_audio_transcription.delta":
-			said := ev.Transcript
-			if said == "" {
-				said = ev.Text
+			next, changed := partials[ev.ItemID].apply(ev)
+			if !changed {
+				continue
 			}
-			if strings.HasSuffix(ev.Type, ".delta") {
-				said = partials[ev.ItemID] + ev.Delta
-			}
-			partials[ev.ItemID] = said
+			partials[ev.ItemID] = next
+			said := next.text
 			if strings.TrimSpace(said) != "" {
 				s.stateMu.RLock()
 				st := State{Locked: s.locked, Fast: said}
@@ -225,15 +310,16 @@ func (s *Session) realtimeOnce() error {
 			if said == "" {
 				continue
 			}
-			start := utterStart
-			if start < 0 {
-				start = s.realtimePos(base, nil)
-			}
-			end := utterEnd
+			b := item(ev.ItemID)
+			delete(utter, ev.ItemID)
+			end := b.end
 			if end < 0 {
 				end = s.realtimePos(base, nil)
 			}
-			utterStart, utterEnd = -1, -1
+			start := b.start
+			if start < 0 || start > end {
+				start = end
+			}
 			s.stateMu.Lock()
 			if s.locked != "" {
 				s.locked += " "
@@ -264,6 +350,27 @@ func (s *Session) realtimePos(base int, ms *float64) int {
 	return s.rtSent
 }
 
+func realtimePing(ctx context.Context, conn *websocket.Conn) error {
+	ticker := time.NewTicker(realtimePingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		pctx, pcancel := context.WithTimeout(ctx, realtimePingTimeout)
+		err := conn.Ping(pctx)
+		pcancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("ping: %w", err)
+		}
+	}
+}
+
 func (s *Session) realtimeSend(ctx context.Context, conn *websocket.Conn, base int) error {
 	ticker := time.NewTicker(realtimeTick)
 	defer ticker.Stop()
@@ -279,14 +386,16 @@ func (s *Session) realtimeSend(ctx context.Context, conn *websocket.Conn, base i
 		case <-ticker.C:
 		}
 		s.pcmMu.Lock()
-		from := s.rtSent * bytesPerSample
+		from := max(0, s.rtSent-s.pcmBase) * bytesPerSample
 		var chunk []byte
 		if from < len(s.pcm) {
 			chunk = make([]byte, len(s.pcm)-from)
 			copy(chunk, s.pcm[from:])
-			s.rtSent = len(s.pcm) / bytesPerSample
+			s.rtSent = s.pcmBase + len(s.pcm)/bytesPerSample
 		}
+		sent := s.rtSent
 		s.pcmMu.Unlock()
+		s.trimPCM(sent)
 		if len(chunk) < bytesPerSample {
 			continue
 		}
@@ -340,4 +449,26 @@ func upsample16to24(in []byte, carry *int16, haveCarry *bool) []byte {
 	*carry = samples[len(samples)-1]
 	*haveCarry = true
 	return out
+}
+
+// livePartial is the preview text of one item. speaches sends the whole preview and, from a
+// streaming recogniser, the same words again as a delta: an item that has whole previews takes
+// its text from those alone, or every agreed word shows twice.
+type livePartial struct {
+	text string
+	full bool
+}
+
+func (p livePartial) apply(ev realtimeEvent) (livePartial, bool) {
+	if strings.HasSuffix(ev.Type, ".delta") {
+		if p.full {
+			return p, false
+		}
+		return livePartial{text: p.text + ev.Delta}, true
+	}
+	said := ev.Transcript
+	if said == "" {
+		said = ev.Text
+	}
+	return livePartial{text: said, full: true}, true
 }

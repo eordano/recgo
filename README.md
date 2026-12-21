@@ -41,8 +41,11 @@ has no monitor sources.
 | Default-output watcher / re-assert | works | `SwitchAudioSource` (2s poll; no CoreAudio event API without cgo) |
 | Silence watchdog | works (on by default) | — |
 | `recgo-desktop` | works | `screencapture(1)` (ships with macOS); Screen Recording + Microphone TCC grants |
+| `recgo-desktop` screen video | Linux only | `video.mkv` in the session folder beside the screenshots, from the same portal stream: H.264 (x264, from `gst-plugins-ugly`) or VP8 when that is missing, at most 15 frames a second and none while the screen is still. `SESSION.md` and `session.json` (`videoStartMs`) say where its first frame falls on the session clock. A single window is recorded at the size it had at the start. The file is synced with the rest of the folder; `--screen-video=false` keeps screenshots only |
 | `recgo-desktop` click screenshots | works | macOS: Accessibility (or Input Monitoring) TCC grant; Linux (KDE Plasma): your user in the `input` group (evdev for the press, a KWin script for the pointer position and the window under it); `--click-shots=false` disables |
 | `recgo-desktop` focus/dialog screenshots | works | macOS: rides the Screen Recording grant; Linux (KDE Plasma): a KWin script reports focus changes and new windows; `--focus-shots=false` disables |
+| `recgo-desktop` typing detection | Linux only | read access to `/dev/input` (the `input` group, as for click screenshots): one `Typing:` line per burst of keys with the key count, the duration and the focused window, and a screenshot when the burst ends; which keys were pressed is never recorded, and shortcuts (Ctrl/Alt/Meta held) do not count; with a followed browser the line names the field typed into; `--typing=false` disables |
+| `recgo-desktop` browser info | works when a browser answers | a Chromium started with `--remote-debugging-port=9222` (`--browser-port N` for another port, `0` disables): a click in a page carries the element under it and the page URL, matched to the desktop click by time; typing names the field; tabs focused or clicked during the recording add their navigation, console and network-error lines; tabs never touched are not recorded; with no browser on the port the recording is unchanged |
 | `recgo-desktop` window capture | unsupported | interactive `-w` mode removed (blocked waiting for a click) |
 | `recgo-alttester` (desktop capture + Unity element under each click) | works on KDE Plasma | same grants as `recgo-desktop`, plus the dev build launched with `--alttester 127.0.0.1:13000` dialing recgo; see [RECGO-ALTTESTER.md](RECGO-ALTTESTER.md) |
 | `recgo-window` (one screen, picked at start) | works | same grants as `recgo-desktop`; `-screen N` (numbers from `-list-screens`, or `main`) skips the terminal prompt, which is how the app passes its picker's choice |
@@ -206,9 +209,15 @@ desktop app's Microphone device setting) always wins.
 Live transcription has two modes. Local runs ffmpeg's `whisper` audio filter
 (`-af "whisper=model=<ggml model>:language=…:queue=…:destination=…:format=srt"`),
 which needs FFmpeg 8.0+ built with the filter and a whisper.cpp ggml model.
-Remote POSTs overlapping audio chunks to the OpenAI-compatible
-`/v1/audio/transcriptions` endpoint configured under `[transcription.remote]`,
-deduplicating the overlap on merge. Either way the transcript is saved as an
+Remote streams the audio over the endpoint's `/v1/realtime` websocket
+(speaches-plus runs Silero VAD server-side and sends partials while you speak,
+a transcript per utterance when it ends). An endpoint without the websocket,
+or `RECGO_LIVE_LANE=chunked`, drops to the chunked lane: Silero v6.2 runs in
+the client (`internal/vad`, pure Go, from the `ggml-silero-*.bin` the desktop
+module installs) and an utterance is POSTed to `/v1/audio/transcriptions`
+when it ends, or at a pause once it passes 3 s; silence never leaves the
+machine, because Whisper fills it with invented text. Without a Silero model
+the chunked lane posts every 3 s as before. Either way the transcript is saved as an
 `.srt` next to the recording.
 
 ---
