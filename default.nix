@@ -3,7 +3,7 @@
   stdenv,
   stdenvNoCC,
   buildGoLatestModule,
-  ffmpeg-full,
+  ffmpeg,
   chromium,
   whisper-cpp,
   gst_all_1,
@@ -18,10 +18,6 @@
 }:
 
 let
-  ffmpeg = ffmpeg-full.override {
-    withWhisper = false;
-    withFrei0r = false;
-  };
   binary = buildGoLatestModule {
     pname = "recgo";
     version = "0.1.0";
@@ -35,7 +31,7 @@ let
       ];
     };
 
-    vendorHash = "sha256-s7cRKPVP9GUmq98uyJ7e7EAMTDIUh+JPtdRNbAdBBLY=";
+    vendorHash = "sha256-Azx7WsX01pmvq4iZCFw6XvUFa413tsRhIyKEgAOsDu4=";
 
     __darwinAllowLocalNetworking = true;
   };
